@@ -99,10 +99,22 @@ func ResolvePartialID(ctx context.Context, store storage.Storage, input string) 
 		normalizedID = prefixWithHyphen + input
 	}
 
-	// Try exact match on normalized ID using SearchIssues (GH#942)
-	normalizedFilter := types.IssueFilter{IDs: []string{normalizedID}}
-	if issues, err := store.SearchIssues(ctx, "", normalizedFilter); err == nil && len(issues) > 0 {
-		return issues[0].ID, nil
+	// Try exact match on normalized IDs using SearchIssues (GH#942).
+	// Support wisp shorthand like "wisp-t3st" for canonical IDs stored as
+	// "bd-wisp-t3st" under the configured repo prefix.
+	exactCandidates := []string{normalizedID}
+	if strings.HasPrefix(input, "wisp-") {
+		canonicalWispID := prefixWithHyphen + input
+		if canonicalWispID != normalizedID {
+			exactCandidates = append(exactCandidates, canonicalWispID)
+		}
+	}
+
+	for _, candidate := range exactCandidates {
+		normalizedFilter := types.IssueFilter{IDs: []string{candidate}}
+		if issues, err := store.SearchIssues(ctx, "", normalizedFilter); err == nil && len(issues) > 0 {
+			return issues[0].ID, nil
+		}
 	}
 
 	// If exact match failed, try substring search.
