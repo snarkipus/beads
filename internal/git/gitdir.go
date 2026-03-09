@@ -32,6 +32,9 @@ func initGitContext() {
 	cmd := exec.Command("git", "rev-parse", "--git-dir", "--git-common-dir", "--show-toplevel")
 	output, err := cmd.Output()
 	if err != nil {
+		if fallbackErr := initGitContextFromFilesystem(); fallbackErr == nil {
+			return
+		}
 		gitCtx.err = fmt.Errorf("not a git repository: %w", err)
 		return
 	}
@@ -76,6 +79,149 @@ func initGitContext() {
 		repoRoot = canonicalized
 	}
 	gitCtx.repoRoot = repoRoot
+}
+
+func initGitContextFromFilesystem() error {
+	cwd, err := os.Getwd()
+	if err != nil {
+		return fmt.Errorf("failed to get current directory: %w", err)
+	}
+
+	repoRoot, gitDirPath, err := findRepoRootAndGitPath(cwd)
+	if err != nil {
+		return err
+	}
+
+	actualGitDir, commonDir, err := resolveGitPaths(repoRoot, gitDirPath)
+	if err != nil {
+		return err
+	}
+
+	gitCtx.gitDir = actualGitDir
+	gitCtx.commonDir = commonDir
+	gitCtx.isWorktree = actualGitDir != commonDir
+
+	if resolved, err := filepath.EvalSymlinks(repoRoot); err == nil {
+		repoRoot = resolved
+	}
+	if canonicalized := canonicalizeCase(repoRoot); canonicalized != "" {
+		repoRoot = canonicalized
+	}
+	gitCtx.repoRoot = repoRoot
+
+	return nil
+}
+
+func findRepoRootAndGitPath(start string) (string, string, error) {
+	dir := start
+	for {
+		gitPath := filepath.Join(dir, ".git")
+		if _, err := os.Stat(gitPath); err == nil {
+			return dir, gitPath, nil
+		}
+
+		if isBareGitDir(dir) {
+			return dir, dir, nil
+		}
+
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			break
+		}
+		dir = parent
+	}
+
+	return "", "", fmt.Errorf("no .git entry found")
+}
+
+func isBareGitDir(dir string) bool {
+	if _, err := os.Stat(filepath.Join(dir, "HEAD")); err != nil {
+		return false
+	}
+	if info, err := os.Stat(filepath.Join(dir, "objects")); err != nil || !info.IsDir() {
+		return false
+	}
+	if info, err := os.Stat(filepath.Join(dir, "refs")); err != nil || !info.IsDir() {
+		return false
+	}
+	return true
+}
+
+func isConfiguredBareRepo(gitDir string) bool {
+	data, err := os.ReadFile(filepath.Join(gitDir, "config"))
+	if err != nil {
+		return false
+	}
+
+	inCore := false
+	for _, line := range strings.Split(string(data), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, ";") {
+			continue
+		}
+		if strings.HasPrefix(line, "[") && strings.HasSuffix(line, "]") {
+			inCore = line == "[core]"
+			continue
+		}
+		if !inCore {
+			continue
+		}
+		parts := strings.SplitN(line, "=", 2)
+		if len(parts) != 2 {
+			continue
+		}
+		if strings.TrimSpace(parts[0]) == "bare" {
+			return strings.EqualFold(strings.TrimSpace(parts[1]), "true")
+		}
+	}
+
+	return false
+}
+
+func resolveGitPaths(repoRoot, gitPath string) (string, string, error) {
+	info, err := os.Stat(gitPath)
+	if err != nil {
+		return "", "", fmt.Errorf("failed to stat .git: %w", err)
+	}
+
+	if info.IsDir() {
+		gitDir := gitPath
+		commonDir := gitPath
+		return gitDir, commonDir, nil
+	}
+
+	data, err := os.ReadFile(gitPath)
+	if err != nil {
+		return "", "", fmt.Errorf("failed to read .git file: %w", err)
+	}
+
+	content := strings.TrimSpace(string(data))
+	const prefix = "gitdir: "
+	if !strings.HasPrefix(content, prefix) {
+		return "", "", fmt.Errorf("unexpected .git file format")
+	}
+
+	gitDir := content[len(prefix):]
+	if !filepath.IsAbs(gitDir) {
+		gitDir = filepath.Join(repoRoot, gitDir)
+	}
+	if abs, err := filepath.Abs(gitDir); err == nil {
+		gitDir = abs
+	}
+
+	commonDir := gitDir
+	commondirPath := filepath.Join(gitDir, "commondir")
+	if data, err := os.ReadFile(commondirPath); err == nil {
+		commonDir = strings.TrimSpace(string(data))
+		if !filepath.IsAbs(commonDir) {
+			commonDir = filepath.Join(gitDir, commonDir)
+		}
+		if abs, err := filepath.Abs(commonDir); err == nil {
+			commonDir = abs
+		}
+	}
+
+	return gitDir, commonDir, nil
 }
 
 // getGitContext returns the cached git context, initializing it if needed.
@@ -213,6 +359,12 @@ func GetMainRepoRoot() (string, error) {
 		return "", err
 	}
 	if ctx.isWorktree {
+		if filepath.Base(ctx.commonDir) != ".git" {
+			if isConfiguredBareRepo(ctx.commonDir) {
+				return ctx.commonDir, nil
+			}
+			return "", fmt.Errorf("cannot determine main repo root for worktree with external non-bare git dir: %s", ctx.commonDir)
+		}
 		// For worktrees, the main repo root is the parent of the shared .git directory.
 		return filepath.Dir(ctx.commonDir), nil
 	}
