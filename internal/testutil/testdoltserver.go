@@ -16,6 +16,7 @@ import (
 	_ "github.com/go-sql-driver/mysql" // required by testcontainers Dolt module
 	"github.com/testcontainers/testcontainers-go"
 	"github.com/testcontainers/testcontainers-go/modules/dolt"
+	"github.com/testcontainers/testcontainers-go/wait"
 )
 
 // doltServer represents a running test Dolt container instance.
@@ -25,6 +26,10 @@ type doltServer struct {
 
 // serverStartTimeout is the max time to wait for the test Dolt server to accept connections.
 const serverStartTimeout = 60 * time.Second
+
+// doltReadyLog is emitted by the container entrypoint after all init scripts,
+// user creation, and database setup complete.
+const doltReadyLog = "Dolt init process done. Ready for connections."
 
 // Module-level singleton state.
 var (
@@ -145,6 +150,7 @@ func startDoltContainer() error {
 		// "localhost", so root@localhost won't match external connections.
 		// Set to "%" so root can connect from any host.
 		testcontainers.WithEnv(map[string]string{"DOLT_ROOT_HOST": "%"}),
+		doltReadyOption(),
 	)
 	if err != nil {
 		return fmt.Errorf("starting Dolt container: %w", err)
@@ -193,6 +199,7 @@ func StartIsolatedDoltContainer(t *testing.T) string {
 	ctr, err := dolt.Run(ctx, DoltDockerImage,
 		dolt.WithDatabase("beads_test"),
 		testcontainers.WithEnv(map[string]string{"DOLT_ROOT_HOST": "%"}),
+		doltReadyOption(),
 	)
 	if err != nil {
 		t.Fatalf("starting Dolt container: %v", err)
@@ -211,6 +218,12 @@ func StartIsolatedDoltContainer(t *testing.T) string {
 	portStr := port.Port()
 	t.Setenv("BEADS_DOLT_PORT", portStr)
 	return portStr
+}
+
+func doltReadyOption() testcontainers.CustomizeRequestOption {
+	return testcontainers.WithWaitStrategy(
+		wait.ForLog(doltReadyLog).WithStartupTimeout(serverStartTimeout),
+	)
 }
 
 // ensureSharedContainer starts the singleton container and sets BEADS_DOLT_PORT.
